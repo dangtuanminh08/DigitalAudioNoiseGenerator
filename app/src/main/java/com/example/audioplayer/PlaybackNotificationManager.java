@@ -12,25 +12,19 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.Build;
-import android.os.Bundle;
-import android.support.v4.media.MediaMetadataCompat;
-import android.support.v4.media.session.MediaSessionCompat;
-import android.support.v4.media.session.PlaybackStateCompat;
 import android.text.TextUtils;
 
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.annotation.RequiresApi;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
-import androidx.media.app.NotificationCompat.MediaStyle;
-import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
-import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.session.MediaSession;
+import androidx.media3.session.MediaStyleNotificationHelper;
 
 import java.util.Objects;
 
@@ -38,14 +32,12 @@ public class PlaybackNotificationManager {
 
     static final int NOTIFICATION_ID = 1;
     private static final String CHANNEL_ID = "media_playback_channel";
-    private static final String CUSTOM_ACTION_RELEASE = "ACTION_RELEASE";
     private static final int LARGE_ICON_MAX_PX = 512;
 
     private final Context context;
-    private final MediaSessionCompat mediaSession;
+    private final MediaSession mediaSession;
     private final ExoPlayer player;
     private final Bitmap largeIcon;
-    private final PlaybackStateCompat.CustomAction releaseAction;
 
     private boolean notificationPosted = false;
     @Nullable
@@ -54,32 +46,18 @@ public class PlaybackNotificationManager {
     private String postedArtist;
     private boolean postedPlaying = false;
 
-    private boolean metadataApplied = false;
-    @Nullable
-    private String metaTitle;
-    @Nullable
-    private String metaArtist;
-    private long metaDuration = C.TIME_UNSET;
-
-    public PlaybackNotificationManager(Context context, MediaSessionCompat mediaSession, ExoPlayer player) {
+    public PlaybackNotificationManager(Context context, MediaSession mediaSession, ExoPlayer player) {
         this.context = context.getApplicationContext();
         this.mediaSession = mediaSession;
         this.player = player;
         this.largeIcon = decodeScaled(this.context, R.drawable.notification_image);
-        this.releaseAction = new PlaybackStateCompat.CustomAction.Builder(
-                CUSTOM_ACTION_RELEASE, this.context.getString(R.string.action_release), R.drawable.exit)
-                .build();
     }
 
     void start() {
         createNotificationChannel();
-        mediaSession.setCallback(new MediaSessionCallback());
-        mediaSession.setActive(true);
-        updatePlaybackState();
     }
 
     void release() {
-        mediaSession.setActive(false);
         mediaSession.release();
         NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID);
     }
@@ -99,8 +77,6 @@ public class PlaybackNotificationManager {
     }
 
     void refresh() {
-        updateSessionMetadata();
-
         MediaItem item = player.getCurrentMediaItem();
         if (item == null) {
             NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID);
@@ -150,8 +126,7 @@ public class PlaybackNotificationManager {
                 .setContentTitle(title)
                 .setContentText(artist)
                 .setContentIntent(launchPendingIntent())
-                .setStyle(new MediaStyle()
-                        .setMediaSession(mediaSession.getSessionToken())
+                .setStyle(new MediaStyleNotificationHelper.MediaStyle(mediaSession)
                         .setShowActionsInCompactView(0, 1, 2))
                 .addAction(isPlaying ? R.drawable.pause : R.drawable.play,
                         context.getString(isPlaying ? R.string.action_pause : R.string.action_play),
@@ -200,108 +175,6 @@ public class PlaybackNotificationManager {
         launch.putExtra(MainActivity.EXTRA_RELEASE_PLAYER, true);
         return PendingIntent.getActivity(context, 11, launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-    }
-
-    void updatePlaybackState() {
-        int state = getState();
-
-        float speed = state == PlaybackStateCompat.STATE_PLAYING
-                ? player.getPlaybackParameters().speed
-                : 0f;
-
-        PlaybackStateCompat playbackState = new PlaybackStateCompat.Builder()
-                .setActions(
-                        PlaybackStateCompat.ACTION_PLAY |
-                                PlaybackStateCompat.ACTION_PAUSE |
-                                PlaybackStateCompat.ACTION_PLAY_PAUSE |
-                                PlaybackStateCompat.ACTION_SKIP_TO_NEXT |
-                                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS |
-                                PlaybackStateCompat.ACTION_SEEK_TO
-                )
-                .addCustomAction(releaseAction)
-                .setState(state, player.getCurrentPosition(), speed)
-                .setBufferedPosition(player.getBufferedPosition())
-                .build();
-
-        mediaSession.setPlaybackState(playbackState);
-    }
-
-    private int getState() {
-        int state;
-        int exoState = player.getPlaybackState();
-        if (player.getCurrentMediaItem() == null) {
-            state = PlaybackStateCompat.STATE_NONE;
-        } else if (player.isPlaying()) {
-            state = PlaybackStateCompat.STATE_PLAYING;
-        } else if (player.getPlayWhenReady() && exoState == Player.STATE_BUFFERING) {
-            state = PlaybackStateCompat.STATE_BUFFERING;
-        } else if (exoState == Player.STATE_ENDED) {
-            state = PlaybackStateCompat.STATE_STOPPED;
-        } else {
-            state = PlaybackStateCompat.STATE_PAUSED;
-        }
-        return state;
-    }
-
-    /** Title, artist and duration for system media controls. Skips the call when nothing changed. */
-    void updateSessionMetadata() {
-        MediaItem item = player.getCurrentMediaItem();
-        String title = item != null ? toStringOrNull(item.mediaMetadata.title) : null;
-        String artist = item != null ? toStringOrNull(item.mediaMetadata.artist) : null;
-        long duration = player.getDuration();
-        if (duration < 0) duration = C.TIME_UNSET;
-
-        if (metadataApplied
-                && Objects.equals(title, metaTitle)
-                && Objects.equals(artist, metaArtist)
-                && duration == metaDuration) {
-            return;
-        }
-
-        metadataApplied = true;
-        metaTitle = title;
-        metaArtist = artist;
-        metaDuration = duration;
-
-        MediaMetadataCompat.Builder builder = new MediaMetadataCompat.Builder();
-        if (title != null) builder.putString(MediaMetadataCompat.METADATA_KEY_TITLE, title);
-        if (artist != null) builder.putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist);
-        if (duration != C.TIME_UNSET) builder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration);
-        mediaSession.setMetadata(builder.build());
-    }
-
-    private class MediaSessionCallback extends MediaSessionCompat.Callback {
-        @Override
-        public void onPlay() {
-            PlayerManager.play();
-        }
-
-        @Override
-        public void onPause() {
-            PlayerManager.pause();
-        }
-
-        @Override
-        public void onSkipToNext() {
-            PlayerManager.skipToNext();
-        }
-
-        @Override
-        public void onSkipToPrevious() {
-            PlayerManager.skipToPrevious();
-        }
-
-        @Override
-        public void onSeekTo(long pos) {
-            player.seekTo(pos);
-        }
-
-        @Override
-        public void onCustomAction(@NonNull String action, Bundle extras) {
-            if (CUSTOM_ACTION_RELEASE.equals(action)) {
-                PlayerManager.shutdown(context);
-            }
-        }
     }
 
     @Nullable

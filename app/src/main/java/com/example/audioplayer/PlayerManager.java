@@ -2,9 +2,13 @@ package com.example.audioplayer;
 
 import android.annotation.SuppressLint;
 import android.app.Notification;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
-import android.support.v4.media.session.MediaSessionCompat;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -12,32 +16,52 @@ import androidx.annotation.OptIn;
 import androidx.core.content.ContextCompat;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
+import androidx.media3.common.ForwardingPlayer;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
-import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+import androidx.media3.extractor.flac.FlacExtractor;
+import androidx.media3.extractor.mp3.Mp3Extractor;
+import androidx.media3.session.CommandButton;
+import androidx.media3.session.MediaSession;
+import androidx.media3.session.SessionCommand;
+import androidx.media3.session.SessionCommands;
+import androidx.media3.session.SessionError;
+import androidx.media3.session.SessionResult;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 
 import java.util.ArrayList;
 import java.util.List;
 
+//"Global" instance of the ExoPlayer and its MediaSession.
+@OptIn(markerClass = UnstableApi.class)
 public class PlayerManager {
 
+    private static final String TAG = "PlayerManager";
+    private static final String CUSTOM_ACTION_RELEASE = "ACTION_RELEASE";
+    private static final SessionCommand RELEASE_COMMAND = new SessionCommand(CUSTOM_ACTION_RELEASE, Bundle.EMPTY);
     private static final boolean ENABLE_AUDIO_OFFLOAD = false;
-
     private static final long PREVIOUS_RESTART_THRESHOLD_MS = 7000;
 
     private static ExoPlayer player;
+    private static MediaSession mediaSession;
     @SuppressLint("StaticFieldLeak")
     private static Context appContext;
     private static PlaybackNotificationManager notificationManager;
     private static SessionListener sessionListener;
 
-    private PlayerManager() {}
+    private PlayerManager() {
+    }
 
     public static ExoPlayer getPlayer(Context context) {
         if (player == null) {
@@ -48,7 +72,12 @@ public class PlayerManager {
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                     .build();
 
+            DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory()
+                    .setMp3ExtractorFlags(Mp3Extractor.FLAG_DISABLE_ID3_METADATA)
+                    .setFlacExtractorFlags(FlacExtractor.FLAG_DISABLE_ID3_METADATA);
+
             player = new ExoPlayer.Builder(appContext)
+                    .setMediaSourceFactory(new DefaultMediaSourceFactory(appContext, extractorsFactory))
                     .setAudioAttributes(audioAttributes, true)
                     .setHandleAudioBecomingNoisy(true)
                     .setWakeMode(C.WAKE_MODE_LOCAL)
@@ -58,7 +87,7 @@ public class PlayerManager {
                 enableAudioOffload(player);
             }
 
-            MediaSessionCompat mediaSession = new MediaSessionCompat(appContext, "Minh");
+            mediaSession = createMediaSession(appContext, player);
             notificationManager = new PlaybackNotificationManager(appContext, mediaSession, player);
             notificationManager.start();
 
@@ -68,7 +97,27 @@ public class PlayerManager {
         return player;
     }
 
-    @OptIn(markerClass = UnstableApi.class)
+    private static MediaSession createMediaSession(Context context, ExoPlayer exoPlayer) {
+        CommandButton releaseButton = new CommandButton.Builder()
+                .setDisplayName(context.getString(R.string.action_release)).setCustomIconResId(R.drawable.exit)
+                .setSessionCommand(RELEASE_COMMAND)
+                .build();
+
+        MediaSession.Builder builder = new MediaSession.Builder(context, new SessionPlayer(exoPlayer))
+                .setId("Minh")
+                .setCallback(new SessionCallback())
+                .setCustomLayout(ImmutableList.of(releaseButton));
+
+        Intent launchIntent = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+        if (launchIntent != null) {
+            builder.setSessionActivity(PendingIntent.getActivity(
+                    context, 0, launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        }
+
+        return builder.build();
+    }
+
     private static void enableAudioOffload(ExoPlayer exoPlayer) {
         exoPlayer.setTrackSelectionParameters(
                 exoPlayer.getTrackSelectionParameters().buildUpon()
@@ -80,6 +129,7 @@ public class PlayerManager {
                                         .build())
                         .build());
     }
+
     public static void playQueue(Context context, List<Item> items, int startIndex) {
         ExoPlayer exoPlayer = getPlayer(context);
         List<MediaItem> mediaItems = new ArrayList<>(items.size());
@@ -154,10 +204,6 @@ public class PlayerManager {
         player.play();
     }
 
-    public static void pause() {
-        if (player != null) player.pause();
-    }
-
     public static void togglePlayPause() {
         if (player == null) return;
         if (player.isPlaying()) {
@@ -195,29 +241,90 @@ public class PlayerManager {
         try {
             ContextCompat.startForegroundService(appContext, new Intent(appContext, ForegroundService.class));
         } catch (IllegalStateException e) {
-            // Background foreground service start was refused. Playback continues with no foreground service
+            Log.w(TAG, "Foreground service start refused", e);
         }
     }
 
     public static void shutdown(Context context) {
         Context app = context.getApplicationContext();
-        if (player != null) {
-            if (sessionListener != null) player.removeListener(sessionListener);
-            player.release();
+        if (player != null && sessionListener != null) {
+            player.removeListener(sessionListener);
         }
         if (notificationManager != null) {
             notificationManager.release();
         }
+        if (player != null) {
+            player.release();
+        }
         player = null;
+        mediaSession = null;
         notificationManager = null;
         sessionListener = null;
         app.stopService(new Intent(app, ForegroundService.class));
     }
 
     private static void refreshSession() {
-        if (notificationManager == null) return;
-        notificationManager.refresh();
-        notificationManager.updatePlaybackState();
+        if (notificationManager != null) notificationManager.refresh();
+    }
+
+    private static class SessionPlayer extends ForwardingPlayer {
+        SessionPlayer(Player wrappedPlayer) {
+            super(wrappedPlayer);
+        }
+
+        @Override
+        public void play() {
+            PlayerManager.play();
+        }
+
+        @Override
+        public void seekToNext() {
+            skipToNext();
+        }
+
+        @Override
+        public void seekToNextMediaItem() {
+            skipToNext();
+        }
+
+        @Override
+        public void seekToPrevious() {
+            skipToPrevious();
+        }
+
+        @Override
+        public void seekToPreviousMediaItem() {
+            skipToPrevious();
+        }
+    }
+
+    private static class SessionCallback implements MediaSession.Callback {
+        @NonNull
+        @Override
+        public MediaSession.ConnectionResult onConnect(@NonNull MediaSession session,
+                                                       @NonNull MediaSession.ControllerInfo controller) {
+            MediaSession.ConnectionResult defaults = MediaSession.Callback.super.onConnect(session, controller);
+            SessionCommands commands = defaults.availableSessionCommands.buildUpon()
+                    .add(RELEASE_COMMAND)
+                    .build();
+            return MediaSession.ConnectionResult.accept(commands, defaults.availablePlayerCommands);
+        }
+
+        @NonNull
+        @Override
+        public ListenableFuture<SessionResult> onCustomCommand(@NonNull MediaSession session,
+                                                               @NonNull MediaSession.ControllerInfo controller,
+                                                               @NonNull SessionCommand customCommand,
+                                                               @NonNull Bundle args) {
+            if (CUSTOM_ACTION_RELEASE.equals(customCommand.customAction)) {
+                // Releasing the session from inside its own callback is unsafe, so defer it.
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    if (appContext != null) shutdown(appContext);
+                });
+                return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_SUCCESS));
+            }
+            return Futures.immediateFuture(new SessionResult(SessionError.ERROR_NOT_SUPPORTED));
+        }
     }
 
     private static class SessionListener implements Player.Listener {
@@ -251,22 +358,12 @@ public class PlayerManager {
         }
 
         @Override
-        public void onPlaybackParametersChanged(@NonNull PlaybackParameters playbackParameters) {
-            if (notificationManager != null) notificationManager.updatePlaybackState();
-        }
-
-        @Override
-        public void onPositionDiscontinuity(@NonNull Player.PositionInfo oldPosition,
-                                            @NonNull Player.PositionInfo newPosition, int reason) {
-            if (notificationManager != null) notificationManager.updatePlaybackState();
-        }
-
-        @Override
         public void onPlayerError(@NonNull PlaybackException error) {
             ExoPlayer exoPlayer = player;
             if (exoPlayer == null) return;
 
             consecutiveErrors++;
+            Log.e(TAG, "Playback error (" + consecutiveErrors + " in a row)", error);
             if (consecutiveErrors >= exoPlayer.getMediaItemCount()) return;
 
             int next = exoPlayer.getNextMediaItemIndex();

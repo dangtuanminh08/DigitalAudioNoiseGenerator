@@ -10,14 +10,11 @@ import android.util.Log;
 import android.widget.Toast;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 public class MusicRepository {
-
-    private static final String TAG = "MusicRepository";
 
     public List<Item> getMusicFiles(Context context) {
         List<Item> musicItemList = new ArrayList<>();

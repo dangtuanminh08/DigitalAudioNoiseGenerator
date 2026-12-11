@@ -17,7 +17,6 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.StringRes;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
@@ -277,7 +276,6 @@ public class PlayerActivity extends AppCompatActivity {
         speedBar.setMin(1);
         pitchBar.setMin(1);
 
-        // Round, not truncate: 1.1f * 10f can land just under 11.
         speedBar.setProgress(Math.round(playbackSpeedManager.getPlaybackSpeed() * 10f));
         pitchBar.setProgress(Math.round(playbackSpeedManager.getPlaybackPitch() * 10f));
 
@@ -329,7 +327,6 @@ public class PlayerActivity extends AppCompatActivity {
         super.onDestroy();
         handler.removeCallbacks(updateRunnable);
         player.removeListener(playerListener);
-        // PlayerView registers its own listener on the singleton player. Detach it or it leaks this activity.
         playerView.setPlayer(null);
         if (playGif != null) playGif.recycle();
         if (pauseGif != null) pauseGif.recycle();
